@@ -83,6 +83,28 @@ setTimeout(() => {
       END LOOP;
     END $$;
   `).catch(err => console.error('Migration error (kolicina):', err.message));
+
+  // Migracija: polja za slobodan unos u servisima ne smeju imati ogranicenje duzine
+  // (npr. VARCHAR(30) je odbijao duzi unos). VARCHAR -> TEXT ne menja postojece podatke.
+  db.query(`
+    DO $$
+    DECLARE c RECORD;
+    BEGIN
+      FOR c IN
+        SELECT table_schema, table_name, column_name
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'servisi'
+          AND column_name IN ('ime_kupca', 'telefon', 'adresa', 'proizvod_model',
+                              'serijski_broj', 'opis_kvara', 'tehnicar', 'napomene')
+          AND data_type = 'character varying'
+          AND character_maximum_length IS NOT NULL
+      LOOP
+        EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN %I TYPE TEXT',
+                       c.table_schema, c.table_name, c.column_name);
+      END LOOP;
+    END $$;
+  `).catch(err => console.error('Migration error (servisi):', err.message));
 }, 5000);
 
 // bcrypt hash vrednosti za sve korisnike

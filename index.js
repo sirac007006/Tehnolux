@@ -29,6 +29,29 @@ const db = new pg.Pool({
 setTimeout(() => {
   db.query(`ALTER TABLE servisi ADD COLUMN IF NOT EXISTS datum_kupovine DATE`)
     .catch(err => console.error('Migration error (datum_kupovine):', err.message));
+
+  // Migracija: kolicine moraju podrzavati decimale (npr. 8.5 m), ne samo cele brojeve.
+  // Menja samo kolone koje su jos uvek celobrojne, pa je bezbedno pri svakom startu.
+  db.query(`
+    DO $$
+    DECLARE c RECORD;
+    BEGIN
+      FOR c IN
+        SELECT table_schema, table_name, column_name
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND (table_name, column_name) IN (
+            ('lager', 'kolicina'),
+            ('dokumenti', 'kolicina'),
+            ('dokumenti', 'ukupna_kolicina')
+          )
+          AND data_type IN ('smallint', 'integer', 'bigint')
+      LOOP
+        EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN %I TYPE NUMERIC',
+                       c.table_schema, c.table_name, c.column_name);
+      END LOOP;
+    END $$;
+  `).catch(err => console.error('Migration error (kolicina):', err.message));
 }, 5000);
 
 // bcrypt hash vrednosti za sve korisnike

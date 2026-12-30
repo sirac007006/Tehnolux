@@ -25,6 +25,37 @@ const db = new pg.Pool({
     connectionTimeoutMillis: 10000,
 });
 
+// Transakcija mora cela da ide preko JEDNE konekcije. db.query() za svaki upit moze
+// uzeti drugu konekciju iz pool-a, pa BEGIN/COMMIT/ROLLBACK preko njega nisu pouzdani.
+const naGreskuKonekcije = err => console.error('Greška DB konekcije:', err.message);
+
+async function otvoriTransakciju() {
+  const client = await db.connect();
+  client.on('error', naGreskuKonekcije); // bez ovoga prekid konekcije rusi ceo proces
+  try {
+    await client.query('BEGIN');
+    return client;
+  } catch (err) {
+    zatvoriTransakciju(client, err);
+    throw err;
+  }
+}
+
+async function ponistiTransakciju(client) {
+  if (!client) return;
+  try {
+    await client.query('ROLLBACK');
+  } catch (err) {
+    console.error('Greška pri ROLLBACK:', err.message);
+  }
+}
+
+function zatvoriTransakciju(client, err) {
+  if (!client) return;
+  client.removeListener('error', naGreskuKonekcije);
+  client.release(err);
+}
+
 // Migracija: dodaj datum_kupovine kolonu ako ne postoji
 setTimeout(() => {
   db.query(`ALTER TABLE servisi ADD COLUMN IF NOT EXISTS datum_kupovine DATE`)
@@ -1168,6 +1199,7 @@ app.get("/artikli/:sifra", async (req, res) => {
 });
 
 app.post("/artikli", async (req, res) => {
+    let client;
     try {
         const { sifra, naziv, jm, cena, vrsta } = req.body;
 
@@ -1195,10 +1227,10 @@ app.post("/artikli", async (req, res) => {
             });
         }
 
-        await db.query('BEGIN');
+        client = await otvoriTransakciju();
 
         // Ubaci u artikli tabelu
-        const result = await db.query(
+        const result = await client.query(
             'INSERT INTO "artikli" ("sifra", "naziv", "jm", "cena", "vrsta") VALUES ($1, $2, $3, $4, $5) RETURNING *',
             [sifra.trim(), naziv.trim(), jm.trim(), priceValue, vrsta.trim()]
         );
@@ -1207,27 +1239,27 @@ app.post("/artikli", async (req, res) => {
         const cenaBezPDV = priceValue / 1.21;
 
         // Sinhronizuj sa lager tabelom - SA automatskim izračunavanjem cene bez PDV-a
-        const existingLager = await db.query(
+        const existingLager = await client.query(
             'SELECT sifra FROM lager WHERE sifra = $1',
             [sifra]
         );
 
         if (existingLager.rows.length > 0) {
             // Ažuriraj postojeći zapis u lageru
-            await db.query(
+            await client.query(
                 'UPDATE lager SET naziv = $1, "JM" = $2, "cena_bez_PDV" = $3, "cena_sa_PDV" = $4, updated_at = CURRENT_TIMESTAMP WHERE sifra = $5',
                 [naziv.trim(), jm.trim(), cenaBezPDV, priceValue, sifra]
             );
         } else {
             // Kreiraj novi zapis u lageru - SA automatskim izračunavanjem cene bez PDV-a
-            await db.query(
+            await client.query(
                 `INSERT INTO lager (sifra, naziv, "JM", kolicina, "cena_bez_PDV", "cena_sa_PDV", updated_at)
                 VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)`,
                 [sifra, naziv.trim(), jm.trim(), 0, cenaBezPDV, priceValue]
             );
         }
 
-        await db.query('COMMIT');
+        await client.query('COMMIT');
 
         res.status(201).json({
             message: "Artikal je uspešno kreiran i sinhronizovan sa lagerom.",
@@ -1237,13 +1269,16 @@ app.post("/artikli", async (req, res) => {
         });
 
     } catch (error) {
-        await db.query('ROLLBACK');
+        await ponistiTransakciju(client);
         console.error("Error creating article:", error);
         res.status(500).json({ error: "Greška pri kreiranju artikla." });
+    } finally {
+        zatvoriTransakciju(client);
     }
 });
 
 app.put("/artikli/:sifra", async (req, res) => {
+    let client;
     try {
         const { sifra } = req.params;
         const { naziv, jm, cena, vrsta } = req.body;
@@ -1272,9 +1307,9 @@ app.put("/artikli/:sifra", async (req, res) => {
             });
         }
 
-        await db.query('BEGIN');
+        client = await otvoriTransakciju();
 
-        const result = await db.query(
+        const result = await client.query(
             'UPDATE "artikli" SET "naziv" = $1, "jm" = $2, "cena" = $3, "vrsta" = $4 WHERE "sifra" = $5 RETURNING *',
             [naziv.trim(), jm.trim(), priceValue, vrsta.trim(), sifra]
         );
@@ -1283,27 +1318,27 @@ app.put("/artikli/:sifra", async (req, res) => {
         const cenaBezPDV = priceValue / 1.21;
 
         // Sinhronizuj sa lager tabelom - SA automatskim izračunavanjem cene bez PDV-a
-        const existingLager = await db.query(
+        const existingLager = await client.query(
             'SELECT sifra FROM lager WHERE sifra = $1',
             [sifra]
         );
 
         if (existingLager.rows.length > 0) {
             // Ažuriraj postojeći zapis u lageru
-            await db.query(
+            await client.query(
                 'UPDATE lager SET naziv = $1, "JM" = $2, "cena_bez_PDV" = $3, "cena_sa_PDV" = $4, updated_at = CURRENT_TIMESTAMP WHERE sifra = $5',
                 [naziv.trim(), jm.trim(), cenaBezPDV, priceValue, sifra]
             );
         } else {
             // Kreiraj novi zapis u lageru - SA automatskim izračunavanjem cene bez PDV-a
-            await db.query(
+            await client.query(
                 `INSERT INTO lager (sifra, naziv, "JM", kolicina, "cena_bez_PDV", "cena_sa_PDV", updated_at)
                 VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)`,
                 [sifra, naziv.trim(), jm.trim(), 0, cenaBezPDV, priceValue]
             );
         }
 
-        await db.query('COMMIT');
+        await client.query('COMMIT');
 
         res.json({
             message: "Artikal je uspešno ažuriran i sinhronizovan sa lagerom.",
@@ -1313,9 +1348,11 @@ app.put("/artikli/:sifra", async (req, res) => {
         });
 
     } catch (error) {
-        await db.query('ROLLBACK');
+        await ponistiTransakciju(client);
         console.error("Error updating article:", error);
         res.status(500).json({ error: "Greška pri ažuriranju artikla." });
+    } finally {
+        zatvoriTransakciju(client);
     }
 });
 
@@ -2396,8 +2433,9 @@ app.get("/pravljenjedokumenta", async (req, res) => {
 
 // POST - Kreiranje dokumenta sa KOMPLETNIM podacima sačuvanim u bazi
 app.post("/api/pravljenjedokumenta", async (req, res) => {
+    let client;
     try {
-        await db.query('BEGIN');
+        client = await otvoriTransakciju();
         
         const { 
             datum,
@@ -2413,19 +2451,19 @@ app.post("/api/pravljenjedokumenta", async (req, res) => {
         
         // Validacija
         if (!tipDokumenta || !partner || !komercijalist_id || !artikli || artikli.length === 0 || !magacin) {
-            await db.query('ROLLBACK');
+            await ponistiTransakciju(client);
             return res.status(400).json({ 
                 error: "Tip dokumenta, partner, komercijalist, artikli i magacin su obavezni." 
             });
         }
 
         // Validacija komercijalista
-        const komercijalistResult = await db.query(
+        const komercijalistResult = await client.query(
             'SELECT * FROM komercijalisti WHERE id = $1 AND status = \'aktivan\'', 
             [komercijalist_id]
         );
         if (komercijalistResult.rows.length === 0) {
-            await db.query('ROLLBACK');
+            await ponistiTransakciju(client);
             return res.status(400).json({ error: "Komercijalist nije pronađen ili nije aktivan." });
         }
         const komercijalist = komercijalistResult.rows[0];
@@ -2446,7 +2484,7 @@ app.post("/api/pravljenjedokumenta", async (req, res) => {
         
         const docType = documentTypeMap[tipDokumenta] || 'dokument';
         
-        const lastDoc = await db.query(
+        const lastDoc = await client.query(
             `SELECT tip_dokumenta 
              FROM dokumenti 
              WHERE LOWER(tip_dokumenta) LIKE LOWER($1 || '%')
@@ -2477,13 +2515,13 @@ app.post("/api/pravljenjedokumenta", async (req, res) => {
         const fullDocumentNumber = `${baseDocumentNumber}-${magacin}`;
         
         // Pronađi partnera po šifri
-        const partnerResult = await db.query(
+        const partnerResult = await client.query(
             'SELECT * FROM partneri WHERE "Sifra" = $1',
             [partner]
         );
         
         if (partnerResult.rows.length === 0) {
-            await db.query('ROLLBACK');
+            await ponistiTransakciju(client);
             return res.status(400).json({ error: "Partner nije pronađen." });
         }
         
@@ -2502,7 +2540,7 @@ app.post("/api/pravljenjedokumenta", async (req, res) => {
         let lagerUpdateErrors = [];
 
         for (const artikal of artikli) {
-            const lagerResult = await db.query(
+            const lagerResult = await client.query(
                 'SELECT sifra, naziv, "JM", kolicina, "cena_bez_PDV", "cena_sa_PDV" FROM lager WHERE sifra = $1',
                 [artikal.sifra]
             );
@@ -2517,7 +2555,7 @@ app.post("/api/pravljenjedokumenta", async (req, res) => {
             
             // Za otpremnicu i kalkulaciju, oduzmi sa lagera
             if (['otpremnica', 'kalkulacija'].includes(tipDokumenta.toLowerCase())) {
-                await db.query(
+                await client.query(
                     'UPDATE lager SET kolicina = kolicina - $1 WHERE sifra = $2',
                     [requestedQuantity, artikal.sifra]
                 );
@@ -2533,7 +2571,7 @@ app.post("/api/pravljenjedokumenta", async (req, res) => {
             // Ako rabat nije prosleđen, učitaj iz tabele partner_artikal_rabat
             if (individualniRabat === 0) {
                 try {
-                    const rabatResult = await db.query(
+                    const rabatResult = await client.query(
                         'SELECT rabat FROM partner_artikal_rabat WHERE partner_sifra = $1 AND artikal_sifra = $2',
                         [partnerData.Sifra, artikal.sifra]
                     );
@@ -2580,7 +2618,7 @@ app.post("/api/pravljenjedokumenta", async (req, res) => {
         }
 
         if (lagerUpdateErrors.length > 0) {
-            await db.query('ROLLBACK');
+            await ponistiTransakciju(client);
             return res.status(400).json({ 
                 error: "Greške pri obradi lagera",
                 details: lagerUpdateErrors 
@@ -2588,7 +2626,7 @@ app.post("/api/pravljenjedokumenta", async (req, res) => {
         }
 
         if (processedArtikli.length === 0) {
-            await db.query('ROLLBACK');
+            await ponistiTransakciju(client);
             return res.status(400).json({ error: "Nijedan artikal nije uspešno obrađen." });
         }
         
@@ -2603,7 +2641,7 @@ app.post("/api/pravljenjedokumenta", async (req, res) => {
         ).join(', ');
 
         // UPIŠI U BAZU - SVE PODATKE
-        const documentResult = await db.query(
+        const documentResult = await client.query(
             `INSERT INTO dokumenti (
                 datum, 
                 partner, 
@@ -2654,7 +2692,7 @@ app.post("/api/pravljenjedokumenta", async (req, res) => {
 
         const documentId = documentResult.rows[0].id;
         
-        await db.query('COMMIT');
+        await client.query('COMMIT');
 
         console.log(`Document created: ${fullDocumentNumber}, Partner: ${partnerNaziv}, Artikli saved: ${processedArtikli.length}`);
         
@@ -2679,10 +2717,12 @@ app.post("/api/pravljenjedokumenta", async (req, res) => {
         });
         
     } catch (error) {
-        await db.query('ROLLBACK');
+        await ponistiTransakciju(client);
         console.error("Error creating document:", error);
         res.status(500).json({ error: "Greška pri kreiranju dokumenta: " + error.message });
-    } 
+    } finally {
+        zatvoriTransakciju(client);
+    }
 });
 
 
@@ -3483,6 +3523,7 @@ function parseArtikliFromDokument(dokument) {
 
 // PUT - Ažuriraj dokument sa artiklima I NAPOMENOM
 app.put("/api/dokumenti/:id", async (req, res) => {
+    let client;
     try {
         const { id } = req.params;
         const { 
@@ -3501,7 +3542,7 @@ app.put("/api/dokumenti/:id", async (req, res) => {
             });
         }
         
-        await db.query('BEGIN');
+        client = await otvoriTransakciju();
         
         // Kreiraj string artikala za čuvanje
         const artikliString = artikli.map(a => 
@@ -3571,7 +3612,7 @@ app.put("/api/dokumenti/:id", async (req, res) => {
             : 0;
         
         // Ažuriraj dokument SA SVIM PODACIMA uključujući artikli_json
-        await db.query(`
+        await client.query(`
             UPDATE dokumenti SET 
                 datum = $1,
                 partner = $2,
@@ -3616,7 +3657,7 @@ app.put("/api/dokumenti/:id", async (req, res) => {
             id
         ]);
         
-        await db.query('COMMIT');
+        await client.query('COMMIT');
         
         console.log(`Document ${id} updated successfully with ${processedArtikli.length} artikli and napomena: ${napomena ? 'Da' : 'Ne'}`);
         
@@ -3627,9 +3668,11 @@ app.put("/api/dokumenti/:id", async (req, res) => {
         });
         
     } catch (error) {
-        await db.query('ROLLBACK');
+        await ponistiTransakciju(client);
         console.error("Error updating document:", error);
         res.status(500).json({ error: "Greška pri ažuriranju dokumenta: " + error.message });
+    } finally {
+        zatvoriTransakciju(client);
     }
 });
 
@@ -3918,11 +3961,12 @@ app.get("/api/artikli/autocomplete", async (req, res) => {
 });
 // API route za automatsku sinhronizaciju cena iz lager tabele SA PDV kalkulacijom
 app.get("/api/artikli/sync-prices-auto", async (req, res) => {
+    let client;
     try {
-        await db.query('BEGIN');
+        client = await otvoriTransakciju();
 
         // Sinhronizuj cene iz lager tabele u artikli tabelu i ažuriraj cenu bez PDV-a
-        const syncResult = await db.query(`
+        const syncResult = await client.query(`
             UPDATE artikli 
             SET cena = l."cena_sa_PDV"
             FROM lager l 
@@ -3932,7 +3976,7 @@ app.get("/api/artikli/sync-prices-auto", async (req, res) => {
         `);
 
         // Takođe ažuriraj cenu bez PDV-a u lager tabeli za sve artikle
-        const pdvUpdateResult = await db.query(`
+        const pdvUpdateResult = await client.query(`
             UPDATE lager 
             SET "cena_bez_PDV" = "cena_sa_PDV" / 1.21,
                 updated_at = CURRENT_TIMESTAMP
@@ -3940,7 +3984,7 @@ app.get("/api/artikli/sync-prices-auto", async (req, res) => {
             RETURNING sifra, "cena_bez_PDV", "cena_sa_PDV"
         `);
 
-        await db.query('COMMIT');
+        await client.query('COMMIT');
 
         res.json({
             success: true,
@@ -3950,9 +3994,11 @@ app.get("/api/artikli/sync-prices-auto", async (req, res) => {
         });
 
     } catch (error) {
-        await db.query('ROLLBACK');
+        await ponistiTransakciju(client);
         console.error("Error in auto-sync prices:", error);
         res.status(500).json({ error: "Greška pri automatskoj sinhronizaciji cena." });
+    } finally {
+        zatvoriTransakciju(client);
     }
 });
 // API endpoint za dobijanje artikla po šifri
@@ -4627,6 +4673,7 @@ app.get("/api/uplate/stats/monthly", async(req, res) => {
 
 // POST - Bulk import uplata (CSV import funkcionalnost)
 app.post("/api/uplate/bulk-import", async(req, res) => {
+    let client;
     try {
         const { uplate } = req.body;
         
@@ -4642,10 +4689,11 @@ app.post("/api/uplate/bulk-import", async(req, res) => {
             errors: []
         };
         
-        await db.query('BEGIN');
+        client = await otvoriTransakciju();
         
         for (let i = 0; i < uplate.length; i++) {
             const uplata = uplate[i];
+            let redZapocet = false;
             
             try {
                 // Validacija osnovnih polja
@@ -4669,7 +4717,10 @@ app.post("/api/uplate/bulk-import", async(req, res) => {
                     throw new Error(`Red ${i + 1}: Nevaljan status`);
                 }
                 
-                await db.query(`
+                // SAVEPOINT: greska u jednom redu ne sme da poništi ceo import
+                await client.query('SAVEPOINT red');
+                redZapocet = true;
+                await client.query(`
                     INSERT INTO "uplate" (datum, kupac, iznos, nacin, status, dokument, komercijalist, napomene) 
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                 `, [
@@ -4686,12 +4737,13 @@ app.post("/api/uplate/bulk-import", async(req, res) => {
                 results.success++;
                 
             } catch (error) {
+                if (redZapocet) await client.query('ROLLBACK TO SAVEPOINT red');
                 results.failed++;
                 results.errors.push(`Red ${i + 1}: ${error.message}`);
             }
         }
         
-        await db.query('COMMIT');
+        await client.query('COMMIT');
         
         res.json({
             success: true,
@@ -4700,12 +4752,14 @@ app.post("/api/uplate/bulk-import", async(req, res) => {
         });
         
     } catch (error) {
-        await db.query('ROLLBACK');
+        await ponistiTransakciju(client);
         console.error("Error bulk importing payments:", error);
         res.status(500).json({ 
             success: false, 
             error: "Greška pri bulk importu: " + error.message 
         });
+    } finally {
+        zatvoriTransakciju(client);
     }
 });
 
